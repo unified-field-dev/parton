@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use super::shard_params::{shard_hash_bucket, ShardKeyRangeParam, ShardTableRef};
+pub(crate) use super::shard_params::{ShardEngine, ShardOp, ValidatedShardTarget};
+
 /// The supported container lifecycle and inspection operations.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -170,7 +173,172 @@ pub enum TemplatedExecId {
     /// Run on `mongos`. `user` is the target shard name (replica-set name).
     /// `slot_start` is the key value to move (default `0`).
     MongoMoveChunk,
+    /// Set a new password on the `nucleus` and `nucleus_repl` roles (run on the primary).
+    ///
+    /// `psql` reads the new password with `\getenv` from the
+    /// [`ROTATE_NEW_PASSWORD_ENV`] secret env var, so it never appears in argv. The
+    /// `nucleus_repl` change is skipped when that role does not exist.
+    PgRotatePassword,
+    /// `CONFIG SET masterauth` then `CONFIG SET requirepass` via `redis-cli -x` (run on every member).
+    ///
+    /// Logs in with [`ROTATE_OLD_PASSWORD_ENV`] through `REDISCLI_AUTH` and pipes
+    /// [`ROTATE_NEW_PASSWORD_ENV`] on stdin. `requirepass` also replaces the `default` ACL
+    /// user's password.
+    RedisRotatePassword,
+    /// `changeUserPassword('nucleus', …)` via `mongosh --eval` (run on the primary).
+    ///
+    /// Authenticates as `nucleus` with [`ROTATE_OLD_PASSWORD_ENV`] and reads both passwords
+    /// from `process.env`. On a sharded cluster, run it on the config replica-set primary too.
+    MongoChangeUserPassword,
+    /// Override the `default` user's password with a `users.d` file that `ClickHouse` reloads.
+    ///
+    /// The official image defines `default` in read-only users.xml storage, so `ALTER USER`
+    /// cannot change it. The script hashes [`ROTATE_NEW_PASSWORD_ENV`] in the container and writes
+    /// only `<password_sha256_hex>`, so the file at rest holds no plaintext.
+    ChRotatePassword,
+    /// `nats-server --signal reload=1`: re-read the server config (auth block included).
+    ///
+    /// Takes no secret env; the config the server reloads is written outside the container by
+    /// [`NatsAuthConfigWrite`](Self::NatsAuthConfigWrite).
+    NatsAuthReload,
+    /// Write the NATS auth config into a host dir the NATS container bind-mounts.
+    ///
+    /// Runs on the host, not in the container (the NATS image is scratch). `config_dir` must be
+    /// `/var/lib/nucleus/<stack>/<member>/nats-auth`, and absolute host writes need
+    /// `PARTON_ALLOW_HOST_MOUNTS=1`, the same opt-in the bind mount itself needs. Without secret
+    /// env it creates `nats-auth.conf` when missing, with the password read from the container's
+    /// `$NATS_PASSWORD`. With [`ROTATE_NEW_PASSWORD_ENV`] it replaces the file with a bcrypt hash
+    /// of the new password, so the file never holds plaintext. Follow it with
+    /// [`NatsAuthReload`](Self::NatsAuthReload).
+    NatsAuthConfigWrite,
+    /// Whole-database `pg_dump -Fc` of `nucleus`, uploaded with a plain `PUT` to `object_url`.
+    ///
+    /// `object_url` is a presigned URL (query-signed, `UNSIGNED-PAYLOAD`), so no storage key
+    /// goes into the payload. The response payload reports `size_bytes`, the lowercase hex
+    /// `sha256` of the uploaded bytes and the server's `server_version`. `user` defaults to
+    /// `nucleus`.
+    PgLogicalDump,
+    /// Download a [`PgLogicalDump`](Self::PgLogicalDump) object with a plain `GET` from
+    /// `object_url`, check it against `expected_sha256`, then `pg_restore --clean` it into
+    /// `nucleus`.
+    ///
+    /// A checksum mismatch fails without touching the database. The response payload reports the
+    /// `sha256` it read either way. `user` defaults to `nucleus`.
+    PgLogicalRestore,
+    /// Check a manifest table on this member: the table and key column exist, and the key is a
+    /// `NOT NULL` `smallint` / `integer` / `bigint` (`information_schema`).
+    ///
+    /// Requires `shard_table`. Fails with `catalog_mismatch: …` naming the first difference.
+    PgShardCatalogCheck,
+    /// Make the destination peer's rows in `key_range` equal this member's, replacing what is
+    /// there. Creates the destination table from `pg_dump --schema-only` when it is missing, then
+    /// deletes the range and loads `COPY (SELECT … WHERE <range>)` in one transaction.
+    ///
+    /// Requires `shard_table`, `key_range` and the destination `primary_host` / `primary_port`.
+    PgShardRangeCopy,
+    /// Row count and key checksum of `key_range` on this member and on the destination peer.
+    ///
+    /// The checksum is the sum of `hashint8extended(key, 0)` over the range, mod 2^64, so it does
+    /// not depend on row order. Requires `shard_table`, `key_range` and the destination peer.
+    PgShardRangeDigest,
+    /// `count(*)` of a whole table on this member (rebalance load probe). Requires `shard_table`.
+    PgShardTableRows,
+    /// Reject inserts, updates and deletes of rows in `key_range` with a trigger. Setting a fence
+    /// that is already set succeeds. Requires `shard_table` and `key_range`.
+    PgShardFenceSet,
+    /// Drop the fence trigger [`Self::PgShardFenceSet`] made. Succeeds when none is set.
+    PgShardFenceLift,
+    /// Drop the range's fence and delete its rows in one transaction, after routing has moved
+    /// the range away. Safe to repeat. Requires `shard_table` and `key_range`.
+    PgShardSourceRangeDelete,
+    /// Check a manifest table on this member: the table and key column exist, and the key is a
+    /// non-`Nullable` `Int8`–`Int64` / `UInt8`–`UInt32` (`system.columns`).
+    ///
+    /// `shard_table.schema` is the database. Fails with `catalog_mismatch: …`.
+    ChShardCatalogCheck,
+    /// Make the destination peer's rows in `key_range` equal this member's: create the
+    /// destination table from `SHOW CREATE TABLE` when it is missing, clear the range with a
+    /// synchronous `ALTER TABLE … DELETE`, then `INSERT INTO FUNCTION remote(…) SELECT … WHERE
+    /// <range>` from this member.
+    ///
+    /// Requires `shard_table`, `key_range` and the destination peer (native port, default `9000`).
+    ChShardRangeCopy,
+    /// Row count and key checksum (`sum(intHash64(key))`, wrapping at 2^64) of `key_range` on
+    /// this member and on the destination peer.
+    ChShardRangeDigest,
+    /// `count()` of a whole table on this member (rebalance load probe). Requires `shard_table`.
+    ChShardTableRows,
+    /// Reject inserts into `key_range` with a `CHECK NOT (<range>)` constraint. Setting a fence
+    /// that is already set succeeds. Requires `shard_table` and `key_range`.
+    ChShardFenceSet,
+    /// Drop the constraint [`Self::ChShardFenceSet`] added. Succeeds when none is set.
+    ChShardFenceLift,
+    /// Delete the range's rows (synchronous `ALTER TABLE … DELETE`), then drop its fence. Safe
+    /// to repeat. Requires `shard_table` and `key_range`.
+    ChShardSourceRangeDelete,
+    /// `rs.add({host, priority, votes})` via `mongosh --eval` (run on the primary).
+    ///
+    /// Adds a member with the priority and votes in [`TemplatedExecParams::mongo_member`], e.g. a
+    /// peer-cell member at priority 0 and 0 votes. Requires peer `primary_host` / `primary_port`
+    /// (default `27017`). A host that is already a member succeeds with `already_member`; use
+    /// [`MongoRsReconfigMember`](Self::MongoRsReconfigMember) to change its settings.
+    MongoRsAddMember,
+    /// Set one member's priority and votes with `rs.reconfig` (the cross-cell promote step).
+    ///
+    /// `primary_host` / `primary_port` name the member to change. Without
+    /// [`MongoMemberParam::force`] it runs on the primary. With `force` it runs
+    /// `rs.reconfig(conf, {force: true})` on the member it targets, for when the primary's cell is
+    /// gone and no majority is left. Fails with `member_not_found` when the host is not in
+    /// `rs.conf()`; a member that already has these settings succeeds unchanged.
+    MongoRsReconfigMember,
+    /// Create a `JetStream` stream that mirrors a stream, through a peer-cell NATS server.
+    ///
+    /// Runs the `nats` CLI from a one-shot [`NATS_HELPER_IMAGE`] container that shares the NATS
+    /// container's network namespace (the NATS image is scratch), and sends a raw
+    /// `$JS.API.STREAM.CREATE` request built from [`TemplatedExecParams::nats_stream`]. An existing
+    /// stream that already mirrors the same source succeeds with `already_mirrored`. Optional
+    /// [`NATS_PASSWORD_ENV`] secret env logs in as `nucleus`.
+    NatsStreamMirrorAdd,
+    /// Remove a stream's mirror config so it takes writes on `subjects` (the cross-cell switch).
+    ///
+    /// Reads the stream config, drops `mirror`, sets `subjects` and sends
+    /// `$JS.API.STREAM.UPDATE`. A stream with no mirror succeeds with `already_writable`. Servers
+    /// that refuse to change a mirror config fail with `update_refused`. Same helper and secret
+    /// env as [`NatsStreamMirrorAdd`](Self::NatsStreamMirrorAdd).
+    NatsStreamMirrorRemove,
+    /// Read this Postgres member's replication lag with one fixed `psql` query.
+    ///
+    /// The response payload carries `in_recovery`, `wal_receiver_status`, `receive_lsn`,
+    /// `replay_lsn` and `lag_secs`. `lag_secs` is `0` when the WAL receiver is streaming and
+    /// replay has caught up with what it received, otherwise the seconds since the last replayed
+    /// transaction, and `null` on a primary. `user` defaults to `nucleus`.
+    PgReplicationLag,
+    /// Read this Redis member's replication state from `INFO replication`.
+    ///
+    /// The response payload carries `role` (`master` / `replica`), `link_up`,
+    /// `sync_in_progress`, `repl_offset` and `lag_secs`. Redis has no "seconds behind" figure, so
+    /// `lag_secs` is `master_last_io_seconds_ago` while the link is up and `null` otherwise.
+    RedisReplicationLag,
 }
+
+/// Secret env var carrying the password an engine should accept after a rotation template.
+pub const ROTATE_NEW_PASSWORD_ENV: &str = "PARTON_ROTATE_NEW_PASSWORD";
+
+/// Optional secret env var on the Postgres standby templates: the replication role's password.
+///
+/// `pg_basebackup` and `pg_rewind` read it from the helper container's environment.
+pub const STANDBY_REPL_PASSWORD_ENV: &str = "PGPASSWORD";
+
+/// Secret env var carrying the password the engine accepts now (used to authenticate).
+pub const ROTATE_OLD_PASSWORD_ENV: &str = "PARTON_ROTATE_OLD_PASSWORD";
+
+/// Optional secret env var on the NATS mirror templates: the `nucleus` user's current password.
+///
+/// The `nats` CLI in the helper container reads it from its environment.
+pub const NATS_PASSWORD_ENV: &str = "NATS_PASSWORD";
+
+/// Image the NATS mirror templates run the `nats` CLI from (the NATS server image is scratch).
+pub const NATS_HELPER_IMAGE: &str = "docker.io/natsio/nats-box:0.20.2";
 
 impl TemplatedExecId {
     /// Stable wire / log label.
@@ -206,6 +374,80 @@ impl TemplatedExecId {
             Self::MongoShardsvrEnable => "mongo_shardsvr_enable",
             Self::MongoAddShard => "mongo_add_shard",
             Self::MongoMoveChunk => "mongo_move_chunk",
+            Self::PgRotatePassword => "pg_rotate_password",
+            Self::RedisRotatePassword => "redis_rotate_password",
+            Self::MongoChangeUserPassword => "mongo_change_user_password",
+            Self::ChRotatePassword => "ch_rotate_password",
+            Self::NatsAuthReload => "nats_auth_reload",
+            Self::NatsAuthConfigWrite => "nats_auth_config_write",
+            Self::PgLogicalDump => "pg_logical_dump",
+            Self::PgLogicalRestore => "pg_logical_restore",
+            Self::PgShardCatalogCheck => "pg_shard_catalog_check",
+            Self::PgShardRangeCopy => "pg_shard_range_copy",
+            Self::PgShardRangeDigest => "pg_shard_range_digest",
+            Self::PgShardTableRows => "pg_shard_table_rows",
+            Self::PgShardFenceSet => "pg_shard_fence_set",
+            Self::PgShardFenceLift => "pg_shard_fence_lift",
+            Self::PgShardSourceRangeDelete => "pg_shard_source_range_delete",
+            Self::ChShardCatalogCheck => "ch_shard_catalog_check",
+            Self::ChShardRangeCopy => "ch_shard_range_copy",
+            Self::ChShardRangeDigest => "ch_shard_range_digest",
+            Self::ChShardTableRows => "ch_shard_table_rows",
+            Self::ChShardFenceSet => "ch_shard_fence_set",
+            Self::ChShardFenceLift => "ch_shard_fence_lift",
+            Self::ChShardSourceRangeDelete => "ch_shard_source_range_delete",
+            Self::MongoRsAddMember => "mongo_rs_add_member",
+            Self::MongoRsReconfigMember => "mongo_rs_reconfig_member",
+            Self::NatsStreamMirrorAdd => "nats_stream_mirror_add",
+            Self::NatsStreamMirrorRemove => "nats_stream_mirror_remove",
+            Self::PgReplicationLag => "pg_replication_lag",
+            Self::RedisReplicationLag => "redis_replication_lag",
+        }
+    }
+
+    /// Engine and operation for the manifest-driven shard templates; `None` for every other one.
+    #[must_use]
+    pub(crate) fn shard_exec(self) -> Option<(ShardEngine, ShardOp)> {
+        use ShardEngine::{ClickHouse, Postgres};
+        Some(match self {
+            Self::PgShardCatalogCheck => (Postgres, ShardOp::CatalogCheck),
+            Self::PgShardRangeCopy => (Postgres, ShardOp::RangeCopy),
+            Self::PgShardRangeDigest => (Postgres, ShardOp::RangeDigest),
+            Self::PgShardTableRows => (Postgres, ShardOp::TableRows),
+            Self::PgShardFenceSet => (Postgres, ShardOp::FenceSet),
+            Self::PgShardFenceLift => (Postgres, ShardOp::FenceLift),
+            Self::PgShardSourceRangeDelete => (Postgres, ShardOp::SourceRangeDelete),
+            Self::ChShardCatalogCheck => (ClickHouse, ShardOp::CatalogCheck),
+            Self::ChShardRangeCopy => (ClickHouse, ShardOp::RangeCopy),
+            Self::ChShardRangeDigest => (ClickHouse, ShardOp::RangeDigest),
+            Self::ChShardTableRows => (ClickHouse, ShardOp::TableRows),
+            Self::ChShardFenceSet => (ClickHouse, ShardOp::FenceSet),
+            Self::ChShardFenceLift => (ClickHouse, ShardOp::FenceLift),
+            Self::ChShardSourceRangeDelete => (ClickHouse, ShardOp::SourceRangeDelete),
+            _ => return None,
+        })
+    }
+
+    /// Secret env allowlist for templates that take secret env: `(required, optional)` names.
+    ///
+    /// Credential-rotation templates, the Postgres standby templates (optional
+    /// `STANDBY_REPL_PASSWORD_ENV`) and the NATS mirror templates (optional [`NATS_PASSWORD_ENV`]).
+    /// Returns `None` for every other template, which must not carry secret env.
+    #[must_use]
+    pub fn rotation_secret_env(self) -> Option<(&'static [&'static str], &'static [&'static str])> {
+        const NEW: &[&str] = &[ROTATE_NEW_PASSWORD_ENV];
+        const OLD: &[&str] = &[ROTATE_OLD_PASSWORD_ENV];
+        const BOTH: &[&str] = &[ROTATE_NEW_PASSWORD_ENV, ROTATE_OLD_PASSWORD_ENV];
+        const REPL: &[&str] = &[STANDBY_REPL_PASSWORD_ENV];
+        const NATS: &[&str] = &[NATS_PASSWORD_ENV];
+        match self {
+            Self::PgStandbyBootstrap | Self::PgStandbyFollow => Some((&[], REPL)),
+            Self::PgRotatePassword | Self::ChRotatePassword => Some((NEW, OLD)),
+            Self::RedisRotatePassword | Self::MongoChangeUserPassword => Some((BOTH, &[])),
+            Self::NatsAuthReload => Some((&[], &[])),
+            Self::NatsAuthConfigWrite => Some((&[], NEW)),
+            Self::NatsStreamMirrorAdd | Self::NatsStreamMirrorRemove => Some((&[], NATS)),
+            _ => None,
         }
     }
 
@@ -225,9 +467,36 @@ impl TemplatedExecId {
                 | Self::ChRmtFollow
                 | Self::MongoRsInitiate
                 | Self::MongoRsAdd
+                | Self::MongoRsAddMember
+                | Self::MongoRsReconfigMember
                 | Self::MongoConfigRsInitiate
                 | Self::MongoConfigRsAdd
                 | Self::MongoAddShard
+                | Self::PgShardRangeCopy
+                | Self::PgShardRangeDigest
+                | Self::ChShardRangeCopy
+                | Self::ChShardRangeDigest
+        )
+    }
+
+    /// Whether [`TemplatedExecParams`] must include a presigned `object_url`.
+    #[must_use]
+    pub fn requires_object_url(self) -> bool {
+        matches!(self, Self::PgLogicalDump | Self::PgLogicalRestore)
+    }
+
+    /// Whether [`TemplatedExecParams`] must include [`TemplatedExecParams::mongo_member`].
+    #[must_use]
+    pub fn requires_mongo_member(self) -> bool {
+        matches!(self, Self::MongoRsAddMember | Self::MongoRsReconfigMember)
+    }
+
+    /// Whether [`TemplatedExecParams`] must include [`TemplatedExecParams::nats_stream`].
+    #[must_use]
+    pub fn requires_nats_stream(self) -> bool {
+        matches!(
+            self,
+            Self::NatsStreamMirrorAdd | Self::NatsStreamMirrorRemove
         )
     }
 
@@ -289,9 +558,14 @@ impl TemplatedExecId {
             }
             Self::ChRmtBootstrap | Self::ChKeeperQuorumApply => 9181,
             Self::ChRmtFollow => 8123,
-            Self::ChRemoteServersApply | Self::ChShardBulkCopy => 9000,
+            Self::ChRemoteServersApply
+            | Self::ChShardBulkCopy
+            | Self::ChShardRangeCopy
+            | Self::ChShardRangeDigest => 9000,
             Self::MongoRsInitiate
             | Self::MongoRsAdd
+            | Self::MongoRsAddMember
+            | Self::MongoRsReconfigMember
             | Self::MongoConfigRsInitiate
             | Self::MongoConfigRsAdd
             | Self::MongoAddShard => 27017,
@@ -302,6 +576,174 @@ impl TemplatedExecId {
 
 /// Max slots included in one `CLUSTER ADDSLOTS` / SETSLOT batch argv.
 pub const TEMPLATED_EXEC_MAX_SLOT_BATCH: u16 = 64;
+
+/// Max length of a presigned [`TemplatedExecParams::object_url`].
+const OBJECT_URL_MAX_LEN: usize = 8192;
+
+/// Presigned object URL for the logical dump / restore templates.
+///
+/// The query string is a bearer credential until it expires, so `Debug` prints `<redacted>`
+/// and Parton keeps the value out of logs, errors and responses.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct PresignedObjectUrl(pub String);
+
+impl PresignedObjectUrl {
+    /// The URL as sent on the wire.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether no URL was given.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+impl std::fmt::Debug for PresignedObjectUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            f.write_str("PresignedObjectUrl(\"\")")
+        } else {
+            f.write_str("PresignedObjectUrl(<redacted>)")
+        }
+    }
+}
+
+impl From<String> for PresignedObjectUrl {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for PresignedObjectUrl {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+/// Max priority [`MongoMemberParam::priority`] accepts (`MongoDB`'s own limit).
+pub const MONGO_MEMBER_MAX_PRIORITY: u16 = 1000;
+
+/// Member settings for [`TemplatedExecId::MongoRsAddMember`] and
+/// [`TemplatedExecId::MongoRsReconfigMember`].
+///
+/// `priority` is `0..=1000` and `votes` is `0` or `1`. A member with a priority above `0` must
+/// vote, as `MongoDB` requires.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MongoMemberParam {
+    /// Election priority (`0` never becomes primary).
+    pub priority: u16,
+    /// Votes (`0` or `1`).
+    pub votes: u8,
+    /// Reconfig only: `rs.reconfig(conf, {force: true})` on the targeted member, for when no
+    /// majority is left. Rejected on add.
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl MongoMemberParam {
+    fn validate(self, template: TemplatedExecId) -> anyhow::Result<Self> {
+        if self.priority > MONGO_MEMBER_MAX_PRIORITY
+            || self.votes > 1
+            || (self.priority > 0 && self.votes == 0)
+            || (self.force && !matches!(template, TemplatedExecId::MongoRsReconfigMember))
+        {
+            anyhow::bail!("mongo_member_invalid");
+        }
+        Ok(self)
+    }
+}
+
+/// Max subjects [`NatsStreamParam::subjects`] accepts.
+const NATS_MAX_SUBJECTS: usize = 64;
+
+/// Stream names for the NATS mirror templates.
+///
+/// Names and `domain` are `[A-Za-z0-9_-]`, at most 64 characters. `subjects` tokens are
+/// `[A-Za-z0-9_-]`, `*`, or a final `>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatsStreamParam {
+    /// Stream on this server: the mirror to create, or the mirror to make writable.
+    pub stream: String,
+    /// Add only: stream to mirror (defaults to `stream`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Add only: `JetStream` domain of the source server (mirror `external.api` is
+    /// `$JS.<domain>.API`). Empty means the source is in this server's domain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    /// Remove only (required there): subjects the stream takes writes on once it is no longer a
+    /// mirror. Must be empty on add, since a mirror has no subjects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
+}
+
+impl NatsStreamParam {
+    fn validate(&self, template: TemplatedExecId) -> anyhow::Result<Self> {
+        let stream = self.stream.trim();
+        if !nats_name_allowed(stream) {
+            anyhow::bail!("nats_stream_invalid");
+        }
+        let add = matches!(template, TemplatedExecId::NatsStreamMirrorAdd);
+        let source = self.source.trim();
+        let domain = self.domain.trim();
+        let (source, domain) = if add {
+            let source = if source.is_empty() { stream } else { source };
+            if !nats_name_allowed(source) || (!domain.is_empty() && !nats_name_allowed(domain)) {
+                anyhow::bail!("nats_stream_invalid");
+            }
+            (source.to_string(), domain.to_string())
+        } else {
+            if !source.is_empty() || !domain.is_empty() {
+                anyhow::bail!("nats_stream_invalid");
+            }
+            (String::new(), String::new())
+        };
+        let subjects: Vec<String> = self.subjects.iter().map(|s| s.trim().to_string()).collect();
+        let subjects_ok = if add {
+            subjects.is_empty()
+        } else {
+            !subjects.is_empty()
+                && subjects.len() <= NATS_MAX_SUBJECTS
+                && subjects.iter().all(|s| nats_subject_allowed(s))
+        };
+        if !subjects_ok {
+            anyhow::bail!("nats_subjects_invalid");
+        }
+        Ok(Self {
+            stream: stream.to_string(),
+            source,
+            domain,
+            subjects,
+        })
+    }
+}
+
+fn nats_name_allowed(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn nats_subject_allowed(subject: &str) -> bool {
+    if subject.is_empty() || subject.len() > 255 {
+        return false;
+    }
+    let tokens: Vec<&str> = subject.split('.').collect();
+    let last = tokens.len() - 1;
+    tokens.iter().enumerate().all(|(i, t)| {
+        *t == "*"
+            || (*t == ">" && i == last)
+            || (!t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    })
+}
 
 /// Typed parameters for standby / Redis / CLUSTER templates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,6 +771,27 @@ pub struct TemplatedExecParams {
     /// Keeper: `host:port,host:port`. Remote servers: `shard@host:port,shard@host:port`.
     #[serde(default)]
     pub topology_peers: String,
+    /// Presigned `PUT` (dump) or `GET` (restore) URL for the logical dump / restore templates.
+    #[serde(default)]
+    pub object_url: PresignedObjectUrl,
+    /// Lowercase hex SHA-256 the restore template expects the downloaded object to have.
+    #[serde(default)]
+    pub expected_sha256: String,
+    /// Table a `Pg*Shard*` / `Ch*Shard*` template works on (identifiers only, quoted by Parton).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_table: Option<ShardTableRef>,
+    /// Key range for the shard range templates (copy, digest, fence, source delete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<ShardKeyRangeParam>,
+    /// Host dir [`TemplatedExecId::NatsAuthConfigWrite`] writes `nats-auth.conf` into.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_dir: String,
+    /// Member priority and votes for the Mongo add-member / reconfig-member templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mongo_member: Option<MongoMemberParam>,
+    /// Stream names for the NATS mirror templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_stream: Option<NatsStreamParam>,
 }
 
 impl TemplatedExecParams {
@@ -337,7 +800,10 @@ impl TemplatedExecParams {
     /// # Errors
     ///
     /// `primary_host_empty` / `primary_host_invalid` / `user_invalid` /
-    /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid`.
+    /// `cluster_node_id_empty` / `cluster_node_id_invalid` / `slot_range_invalid` /
+    /// `object_url_empty` / `object_url_invalid` / `expected_sha256_invalid` /
+    /// `mongo_member_missing` / `mongo_member_invalid` / `nats_stream_missing` /
+    /// `nats_stream_invalid` / `nats_subjects_invalid`.
     pub fn validate_for(
         &self,
         template: TemplatedExecId,
@@ -369,8 +835,38 @@ impl TemplatedExecParams {
             user = u.to_string();
         }
 
-        // Testing Postgres promote: same default user as standby (`nucleus`); allow override.
-        if matches!(template, TemplatedExecId::PgPromote) {
+        let object_url = self.validate_object_url(template)?;
+        let expected_sha256 = self.validate_expected_sha256(template)?;
+        let shard = self.validate_shard_target(template)?;
+        let config_dir = self.validate_config_dir(template)?;
+        let mongo_member = if template.requires_mongo_member() {
+            let member = self
+                .mongo_member
+                .ok_or_else(|| anyhow::anyhow!("mongo_member_missing"))?;
+            Some(member.validate(template)?)
+        } else {
+            None
+        };
+        let nats_stream = if template.requires_nats_stream() {
+            let stream = self
+                .nats_stream
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("nats_stream_missing"))?;
+            Some(stream.validate(template)?)
+        } else {
+            None
+        };
+
+        // Testing Postgres promote, logical dump / restore and the Postgres shard templates: same
+        // default user as standby (`nucleus`); allow override.
+        if matches!(
+            template,
+            TemplatedExecId::PgPromote
+                | TemplatedExecId::PgLogicalDump
+                | TemplatedExecId::PgLogicalRestore
+                | TemplatedExecId::PgReplicationLag
+        ) || matches!(template.shard_exec(), Some((ShardEngine::Postgres, _)))
+        {
             let u = self.user.trim();
             if u.is_empty() {
                 user = "nucleus".to_string();
@@ -389,7 +885,87 @@ impl TemplatedExecParams {
             slot_start,
             slot_end,
             topology_peers,
+            object_url,
+            expected_sha256,
+            shard,
+            config_dir,
+            mongo_member,
+            nats_stream,
         })
+    }
+
+    fn validate_config_dir(&self, template: TemplatedExecId) -> anyhow::Result<String> {
+        if !matches!(template, TemplatedExecId::NatsAuthConfigWrite) {
+            return Ok(String::new());
+        }
+        let dir = self.config_dir.trim();
+        if dir.is_empty() {
+            anyhow::bail!("config_dir_empty");
+        }
+        if !nats_auth_config_dir_allowed(dir) {
+            anyhow::bail!("config_dir_invalid");
+        }
+        Ok(dir.to_string())
+    }
+
+    /// Syntax checks only; the SSRF host check runs when the transfer starts.
+    fn validate_object_url(&self, template: TemplatedExecId) -> anyhow::Result<PresignedObjectUrl> {
+        if !template.requires_object_url() {
+            return Ok(PresignedObjectUrl::default());
+        }
+        let raw = self.object_url.as_str().trim();
+        if raw.is_empty() {
+            anyhow::bail!("object_url_empty");
+        }
+        if raw.len() > OBJECT_URL_MAX_LEN {
+            anyhow::bail!("object_url_invalid");
+        }
+        // Parse errors echo the input, so they are dropped rather than wrapped.
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            anyhow::bail!("object_url_invalid");
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            anyhow::bail!("object_url_invalid");
+        }
+        Ok(PresignedObjectUrl(raw.to_string()))
+    }
+
+    fn validate_expected_sha256(&self, template: TemplatedExecId) -> anyhow::Result<String> {
+        if !matches!(template, TemplatedExecId::PgLogicalRestore) {
+            return Ok(String::new());
+        }
+        let hex = self.expected_sha256.trim();
+        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("expected_sha256_invalid");
+        }
+        Ok(hex.to_ascii_lowercase())
+    }
+
+    fn validate_shard_target(
+        &self,
+        template: TemplatedExecId,
+    ) -> anyhow::Result<Option<ValidatedShardTarget>> {
+        let Some((_, op)) = template.shard_exec() else {
+            return Ok(None);
+        };
+        let table = self
+            .shard_table
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("shard_table_missing"))?;
+        let range = if op.needs_key_range() {
+            let range = self
+                .key_range
+                .ok_or_else(|| anyhow::anyhow!("key_range_missing"))?;
+            range.validate()?;
+            Some(range)
+        } else {
+            None
+        };
+        Ok(Some(ValidatedShardTarget::new(table, range)?))
     }
 
     fn validate_primary_conn(
@@ -561,6 +1137,48 @@ pub struct ValidatedTemplatedExecParams {
     pub slot_end: u16,
     /// Validated topology peer list (empty when unused).
     pub topology_peers: String,
+    /// Validated presigned object URL (empty when unused).
+    pub object_url: PresignedObjectUrl,
+    /// Validated lowercase hex SHA-256 the restore expects (empty when unused).
+    pub expected_sha256: String,
+    /// Validated shard table and key range (shard templates only).
+    pub shard: Option<ValidatedShardTarget>,
+    /// Validated NATS auth config dir (empty when unused).
+    pub config_dir: String,
+    /// Validated member settings (Mongo add-member / reconfig-member only).
+    pub mongo_member: Option<MongoMemberParam>,
+    /// Validated stream names, `source` defaulted (NATS mirror templates only).
+    pub nats_stream: Option<NatsStreamParam>,
+}
+
+/// Host root every [`TemplatedExecId::NatsAuthConfigWrite`] `config_dir` sits under.
+pub(crate) const NATS_AUTH_CONFIG_ROOT: &str = "/var/lib/nucleus";
+
+/// Last path segment of a NATS auth config dir.
+pub(crate) const NATS_AUTH_CONFIG_DIR_NAME: &str = "nats-auth";
+
+/// `true` only for `/var/lib/nucleus/<seg>/<seg>/nats-auth` with `[A-Za-z0-9_-]` segments.
+///
+/// That shape is the whole carve-out for host writes: no `.` / `..`, no other root, no extra
+/// depth, and the file name is fixed by the template.
+pub(crate) fn nats_auth_config_dir_allowed(dir: &str) -> bool {
+    let Some(rest) = dir
+        .strip_prefix(NATS_AUTH_CONFIG_ROOT)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [stack, member, last] = parts.as_slice() else {
+        return false;
+    };
+    let seg_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    seg_ok(stack) && seg_ok(member) && *last == NATS_AUTH_CONFIG_DIR_NAME
 }
 
 fn templated_host_allowed(host: &str) -> bool {

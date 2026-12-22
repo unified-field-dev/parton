@@ -1,6 +1,7 @@
 //! Fixed argv builders and outcome classifiers for [`super::TemplatedExecId`].
 
 use super::super::types::{TemplatedExecId, ValidatedTemplatedExecParams};
+use std::path::Path;
 
 /// Testing Postgres image used for one-shot `pg_basebackup` / `pg_rewind` helpers.
 pub(crate) const PG_HELPER_IMAGE: &str = "docker.io/library/postgres:16";
@@ -70,7 +71,35 @@ pub(crate) fn promote_exec_argv(
         | TemplatedExecId::MongoConfigRsAdd
         | TemplatedExecId::MongoShardsvrEnable
         | TemplatedExecId::MongoAddShard
-        | TemplatedExecId::MongoMoveChunk => Vec::new(),
+        | TemplatedExecId::MongoMoveChunk
+        | TemplatedExecId::PgRotatePassword
+        | TemplatedExecId::RedisRotatePassword
+        | TemplatedExecId::MongoChangeUserPassword
+        | TemplatedExecId::ChRotatePassword
+        | TemplatedExecId::NatsAuthReload
+        | TemplatedExecId::NatsAuthConfigWrite
+        | TemplatedExecId::PgLogicalDump
+        | TemplatedExecId::PgLogicalRestore
+        | TemplatedExecId::PgShardCatalogCheck
+        | TemplatedExecId::PgShardRangeCopy
+        | TemplatedExecId::PgShardRangeDigest
+        | TemplatedExecId::PgShardTableRows
+        | TemplatedExecId::PgShardFenceSet
+        | TemplatedExecId::PgShardFenceLift
+        | TemplatedExecId::PgShardSourceRangeDelete
+        | TemplatedExecId::ChShardCatalogCheck
+        | TemplatedExecId::ChShardRangeCopy
+        | TemplatedExecId::ChShardRangeDigest
+        | TemplatedExecId::ChShardTableRows
+        | TemplatedExecId::ChShardFenceSet
+        | TemplatedExecId::ChShardFenceLift
+        | TemplatedExecId::ChShardSourceRangeDelete
+        | TemplatedExecId::MongoRsAddMember
+        | TemplatedExecId::MongoRsReconfigMember
+        | TemplatedExecId::NatsStreamMirrorAdd
+        | TemplatedExecId::NatsStreamMirrorRemove
+        | TemplatedExecId::PgReplicationLag
+        | TemplatedExecId::RedisReplicationLag => Vec::new(),
     }
 }
 
@@ -180,10 +209,41 @@ fn promote_success_message(id: TemplatedExecId) -> &'static str {
         TemplatedExecId::MongoShardsvrEnable => "mongo_shardsvr_enable ok",
         TemplatedExecId::MongoAddShard => "mongo_add_shard ok",
         TemplatedExecId::MongoMoveChunk => "mongo_move_chunk ok",
+        TemplatedExecId::PgRotatePassword => "pg_rotate_password ok",
+        TemplatedExecId::RedisRotatePassword => "redis_rotate_password ok",
+        TemplatedExecId::MongoChangeUserPassword => "mongo_change_user_password ok",
+        TemplatedExecId::ChRotatePassword => "ch_rotate_password ok",
+        TemplatedExecId::NatsAuthReload => "nats_auth_reload ok",
+        TemplatedExecId::NatsAuthConfigWrite => "nats_auth_config_write ok",
+        TemplatedExecId::PgLogicalDump => "pg_logical_dump ok",
+        TemplatedExecId::PgLogicalRestore => "pg_logical_restore ok",
+        TemplatedExecId::PgShardCatalogCheck => "pg_shard_catalog_check ok",
+        TemplatedExecId::PgShardRangeCopy => "pg_shard_range_copy ok",
+        TemplatedExecId::PgShardRangeDigest => "pg_shard_range_digest ok",
+        TemplatedExecId::PgShardTableRows => "pg_shard_table_rows ok",
+        TemplatedExecId::PgShardFenceSet => "pg_shard_fence_set ok",
+        TemplatedExecId::PgShardFenceLift => "pg_shard_fence_lift ok",
+        TemplatedExecId::PgShardSourceRangeDelete => "pg_shard_source_range_delete ok",
+        TemplatedExecId::ChShardCatalogCheck => "ch_shard_catalog_check ok",
+        TemplatedExecId::ChShardRangeCopy => "ch_shard_range_copy ok",
+        TemplatedExecId::ChShardRangeDigest => "ch_shard_range_digest ok",
+        TemplatedExecId::ChShardTableRows => "ch_shard_table_rows ok",
+        TemplatedExecId::ChShardFenceSet => "ch_shard_fence_set ok",
+        TemplatedExecId::ChShardFenceLift => "ch_shard_fence_lift ok",
+        TemplatedExecId::ChShardSourceRangeDelete => "ch_shard_source_range_delete ok",
+        TemplatedExecId::MongoRsAddMember => "mongo_rs_add_member ok",
+        TemplatedExecId::MongoRsReconfigMember => "mongo_rs_reconfig_member ok",
+        TemplatedExecId::NatsStreamMirrorAdd => "nats_stream_mirror_add ok",
+        TemplatedExecId::NatsStreamMirrorRemove => "nats_stream_mirror_remove ok",
+        TemplatedExecId::PgReplicationLag => "pg_replication_lag ok",
+        TemplatedExecId::RedisReplicationLag => "redis_replication_lag ok",
     }
 }
 
 fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static str) {
+    if let Some(outcome) = classify_mongo_member_failure(id, lower) {
+        return outcome;
+    }
     match id {
         TemplatedExecId::PgPromote if postgres_idempotent_ok(lower) => {
             (true, "pg_promote already_primary")
@@ -263,6 +323,39 @@ fn classify_promote_failure(id: TemplatedExecId, lower: &str) -> (bool, &'static
         TemplatedExecId::MongoShardsvrEnable => (false, "mongo_shardsvr_enable failed"),
         TemplatedExecId::MongoAddShard => (false, "mongo_add_shard failed"),
         TemplatedExecId::MongoMoveChunk => (false, "mongo_move_chunk failed"),
+        TemplatedExecId::PgRotatePassword => (false, "pg_rotate_password failed"),
+        TemplatedExecId::RedisRotatePassword => (false, "redis_rotate_password failed"),
+        TemplatedExecId::MongoChangeUserPassword
+            if lower.contains("not primary") || lower.contains("notwritableprimary") =>
+        {
+            (false, "mongo_change_user_password not_primary")
+        }
+        TemplatedExecId::MongoChangeUserPassword => (false, "mongo_change_user_password failed"),
+        TemplatedExecId::ChRotatePassword => (false, "ch_rotate_password failed"),
+        TemplatedExecId::NatsAuthReload => (false, "nats_auth_reload failed"),
+        TemplatedExecId::NatsAuthConfigWrite => (false, "nats_auth_config_write failed"),
+        TemplatedExecId::PgLogicalDump => (false, "pg_logical_dump failed"),
+        TemplatedExecId::PgLogicalRestore => (false, "pg_logical_restore failed"),
+        TemplatedExecId::PgShardCatalogCheck => (false, "pg_shard_catalog_check failed"),
+        TemplatedExecId::PgShardRangeCopy => (false, "pg_shard_range_copy failed"),
+        TemplatedExecId::PgShardRangeDigest => (false, "pg_shard_range_digest failed"),
+        TemplatedExecId::PgShardTableRows => (false, "pg_shard_table_rows failed"),
+        TemplatedExecId::PgShardFenceSet => (false, "pg_shard_fence_set failed"),
+        TemplatedExecId::PgShardFenceLift => (false, "pg_shard_fence_lift failed"),
+        TemplatedExecId::PgShardSourceRangeDelete => (false, "pg_shard_source_range_delete failed"),
+        TemplatedExecId::ChShardCatalogCheck => (false, "ch_shard_catalog_check failed"),
+        TemplatedExecId::ChShardRangeCopy => (false, "ch_shard_range_copy failed"),
+        TemplatedExecId::ChShardRangeDigest => (false, "ch_shard_range_digest failed"),
+        TemplatedExecId::ChShardTableRows => (false, "ch_shard_table_rows failed"),
+        TemplatedExecId::ChShardFenceSet => (false, "ch_shard_fence_set failed"),
+        TemplatedExecId::ChShardFenceLift => (false, "ch_shard_fence_lift failed"),
+        TemplatedExecId::ChShardSourceRangeDelete => (false, "ch_shard_source_range_delete failed"),
+        TemplatedExecId::MongoRsAddMember => (false, "mongo_rs_add_member failed"),
+        TemplatedExecId::MongoRsReconfigMember => (false, "mongo_rs_reconfig_member failed"),
+        TemplatedExecId::NatsStreamMirrorAdd => (false, "nats_stream_mirror_add failed"),
+        TemplatedExecId::NatsStreamMirrorRemove => (false, "nats_stream_mirror_remove failed"),
+        TemplatedExecId::PgReplicationLag => (false, "pg_replication_lag failed"),
+        TemplatedExecId::RedisReplicationLag => (false, "redis_replication_lag failed"),
     }
 }
 
@@ -306,6 +399,37 @@ fn mongo_rs_add_idempotent_ok(lower: &str) -> bool {
     lower.contains("already a member") || lower.contains("found two member")
 }
 
+/// Specific outcomes for the cross-cell Mongo member templates; `None` falls through to `failed`.
+fn classify_mongo_member_failure(id: TemplatedExecId, lower: &str) -> Option<(bool, &'static str)> {
+    Some(match id {
+        TemplatedExecId::MongoRsAddMember if mongo_rs_add_idempotent_ok(lower) => {
+            (true, "mongo_rs_add_member already_member")
+        }
+        TemplatedExecId::MongoRsReconfigMember if lower.contains("member_not_found") => {
+            (false, "mongo_rs_reconfig_member member_not_found")
+        }
+        TemplatedExecId::MongoRsAddMember | TemplatedExecId::MongoRsReconfigMember
+            if mongo_not_primary(lower) =>
+        {
+            (
+                false,
+                if matches!(id, TemplatedExecId::MongoRsAddMember) {
+                    "mongo_rs_add_member not_primary"
+                } else {
+                    "mongo_rs_reconfig_member not_primary"
+                },
+            )
+        }
+        _ => return None,
+    })
+}
+
+fn mongo_not_primary(lower: &str) -> bool {
+    lower.contains("notwritableprimary")
+        || lower.contains("not primary")
+        || lower.contains("notmaster")
+}
+
 fn mongo_rs_step_down_idempotent_ok(lower: &str) -> bool {
     lower.contains("not currently a primary") || lower.contains("not primary")
 }
@@ -339,6 +463,29 @@ pub(crate) fn clear_pgdata_argv(container_ref: &str) -> Vec<String> {
     ]
 }
 
+/// `docker run` prefix for the one-shot helpers; `--env-file` carries `PGPASSWORD` when set.
+fn helper_run_argv(container_ref: &str, env_file: Option<&Path>) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["run".into(), "--rm".into()];
+    if let Some(path) = env_file {
+        argv.push("--env-file".into());
+        argv.push(path.display().to_string());
+    }
+    argv.extend([
+        "--volumes-from".into(),
+        container_ref.to_string(),
+        "--add-host".into(),
+        "host.docker.internal:host-gateway".into(),
+    ]);
+    argv
+}
+
+/// Without a sealed password the helper must never prompt; with one, `PGPASSWORD` supplies it.
+fn push_password_mode(argv: &mut Vec<String>, env_file: Option<&Path>) {
+    if env_file.is_none() {
+        argv.push("--no-password".into());
+    }
+}
+
 /// `pg_basebackup -R -X stream` into PGDATA using `--volumes-from`.
 ///
 /// Uses the helper's own bridge network (plus `host.docker.internal`) rather than
@@ -348,14 +495,10 @@ pub(crate) fn clear_pgdata_argv(container_ref: &str) -> Vec<String> {
 pub(crate) fn pg_basebackup_argv(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
 ) -> Vec<String> {
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "--volumes-from".into(),
-        container_ref.to_string(),
-        "--add-host".into(),
-        "host.docker.internal:host-gateway".into(),
+    let mut argv = helper_run_argv(container_ref, env_file);
+    argv.extend([
         PG_HELPER_IMAGE.into(),
         "pg_basebackup".into(),
         "-h".into(),
@@ -369,8 +512,9 @@ pub(crate) fn pg_basebackup_argv(
         "-R".into(),
         "-X".into(),
         "stream".into(),
-        "--no-password".into(),
-    ]
+    ]);
+    push_password_mode(&mut argv, env_file);
+    argv
 }
 
 /// `pg_rewind` against the new primary (may fail; caller falls back to wipe+basebackup).
@@ -380,24 +524,21 @@ pub(crate) fn pg_basebackup_argv(
 pub(crate) fn pg_rewind_argv(
     container_ref: &str,
     params: &ValidatedTemplatedExecParams,
+    env_file: Option<&Path>,
 ) -> Vec<String> {
     let source = format!(
         "host={} port={} user={}",
         params.primary_host, params.primary_port, params.user
     );
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "--volumes-from".into(),
-        container_ref.to_string(),
-        "--add-host".into(),
-        "host.docker.internal:host-gateway".into(),
+    let mut argv = helper_run_argv(container_ref, env_file);
+    argv.extend([
         PG_HELPER_IMAGE.into(),
         "pg_rewind".into(),
         format!("--target-pgdata={PGDATA}"),
         format!("--source-server={source}"),
-        "--no-password".into(),
-    ]
+    ]);
+    push_password_mode(&mut argv, env_file);
+    argv
 }
 
 #[cfg(test)]
@@ -442,6 +583,12 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisReplicaof, &p);
         assert_eq!(&args[2..], ["redis-cli", "REPLICAOF", "10.0.0.5", "6379"]);
@@ -458,6 +605,12 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMeet, &p);
         assert_eq!(
@@ -476,6 +629,12 @@ mod tests {
             slot_start: 10,
             slot_end: 12,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSlotsAssign, &p);
@@ -495,6 +654,12 @@ mod tests {
             slot_start: 7,
             slot_end: 7,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMigrate, &p);
         assert_eq!(
@@ -520,6 +685,12 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args = redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterMyId, &p);
         assert_eq!(&args[2..], ["redis-cli", "CLUSTER", "MYID"]);
@@ -535,6 +706,12 @@ mod tests {
             slot_start: 9,
             slot_end: 9,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
         let args =
             redis_templated_exec_argv("redis-1", TemplatedExecId::RedisClusterSetslotImporting, &p);
@@ -561,8 +738,14 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         };
-        let args = pg_basebackup_argv("pg-1", &p);
+        let args = pg_basebackup_argv("pg-1", &p, None);
         assert!(args.iter().any(|a| a == "pg_basebackup"));
         assert!(args.windows(2).any(|w| w == ["-h", "10.0.0.5"]));
         assert!(args
@@ -570,5 +753,46 @@ mod tests {
             .any(|w| w == ["--add-host", "host.docker.internal:host-gateway"]));
         assert!(!args.iter().any(|a| a.starts_with("--network=container:")));
         assert!(!args.iter().any(|a| a.contains(';')));
+        assert!(args.iter().any(|a| a == "--no-password"));
+        assert!(!args.iter().any(|a| a == "--env-file"));
+    }
+
+    #[test]
+    fn helper_argv_with_env_file_drops_no_password() {
+        let p = ValidatedTemplatedExecParams {
+            primary_host: "10.0.0.5".into(),
+            primary_port: 5432,
+            user: "nucleus_repl".into(),
+            cluster_node_id: String::new(),
+            slot_start: 0,
+            slot_end: 0,
+            topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
+        };
+        let file = Path::new("/tmp/x.env");
+        for args in [
+            pg_basebackup_argv("pg-1", &p, Some(file)),
+            pg_rewind_argv("pg-1", &p, Some(file)),
+        ] {
+            let env = args
+                .iter()
+                .position(|a| a == "--env-file")
+                .expect("env-file");
+            assert_eq!(args[env + 1], "/tmp/x.env");
+            let image = args
+                .iter()
+                .position(|a| a == PG_HELPER_IMAGE)
+                .expect("image");
+            assert!(env < image);
+            assert!(!args.iter().any(|a| a == "--no-password"));
+        }
+        assert!(pg_rewind_argv("pg-1", &p, None)
+            .iter()
+            .any(|a| a == "--no-password"));
     }
 }

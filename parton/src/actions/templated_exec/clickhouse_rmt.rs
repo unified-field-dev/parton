@@ -190,6 +190,12 @@ mod tests {
             slot_start: 0,
             slot_end: 0,
             topology_peers: String::new(),
+            object_url: crate::PresignedObjectUrl::default(),
+            expected_sha256: String::new(),
+            shard: None,
+            config_dir: String::new(),
+            mongo_member: None,
+            nats_stream: None,
         }
     }
 
